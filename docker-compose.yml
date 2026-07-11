@@ -1,0 +1,32 @@
+# Local one-command stack: Postgres (pgvector) + backend (serves built frontend).
+# Usage:  GROQ_API_KEY=gsk_... docker compose up --build
+# Then open http://localhost:8000
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: supplier
+      POSTGRES_PASSWORD: supplier
+      POSTGRES_DB: flipfinder
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U supplier -d flipfinder"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  backend:
+    build: .
+    environment:
+      DATABASE_URL: postgresql://supplier:supplier@db:5432/flipfinder
+      GROQ_API_KEY: ${GROQ_API_KEY}
+      PORT: 8000
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:
