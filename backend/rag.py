@@ -25,8 +25,25 @@ SYSTEM_PROMPT = (
     "shipping, averages, counts, or price thresholds, use the exact numbers in the "
     "COMPUTED FACTS section verbatim — do NOT recalculate them yourself. "
     "Recommend products with clear reasoning based on price, margin, and shipping. "
+    "The conversation so far is provided for context: if the user refers to earlier "
+    "products (\"it\", \"that one\", \"those\"), use the earlier turns and the "
+    "\"PRODUCTS IN FOCUS\" section to understand what they mean. "
     "Be concise and practical. If nothing relevant is available, say so."
 )
+
+# Words/phrases that signal a follow-up referring to earlier products.
+_PRONOUNS = {"it", "its", "that", "this", "those", "these", "them", "they",
+             "one", "ones"}
+_FOLLOWUP_PHRASES = ["tell me more", "more about", "what about", "how about",
+                     "of those", "of these", "of them", "compare them"]
+
+
+def _is_followup(query):
+    q = query.lower().strip()
+    words = re.findall(r"[a-z']+", q)
+    has_pronoun = any(w in _PRONOUNS for w in words)
+    has_phrase = any(p in q for p in _FOLLOWUP_PHRASES)
+    return len(words) <= 8 and (has_pronoun or has_phrase)
 
 _AGG_PATTERNS = [
     "cheap", "cheapest", "affordable", "budget", "lowest price", "least expensive",
@@ -197,7 +214,7 @@ def _named_product(query, matches):
     return top if hits >= max(1, (len(tokens) + 1) // 2) else None
 
 
-def build_context(query, top_k=5):
+def build_context(query, top_k=5, prior_names=None):
     """Gather retrieval + aggregate context for a query (backend-agnostic).
 
     Returns a dict, or None when the catalog is empty. Shared by the non-streaming
@@ -205,60 +222,94 @@ def build_context(query, top_k=5):
 
     Card selection: aggregate questions ("cheapest", "under $20") show the ranked
     set of matching products; specific/recommendation questions show only the
-    clearly-relevant semantic matches (usually one).
+    clearly-relevant semantic matches (usually one). For a follow-up that refers to
+    earlier products ("it", "those"), the previously-shown products are carried
+    forward instead of re-searching on the pronoun.
     """
     store = get_store()
     products = store.all()
     if not products:
         return None
 
-    matches = store.search(embed_one(query), k=top_k)
+    by_name = {p["name"]: p for p in products}
+    prior = [by_name[n] for n in (prior_names or []) if n in by_name]
+    followup = bool(prior) and _is_followup(query)
 
-    facts_text = ""
     aggregate = _has_aggregate_intent(query)
-    # A clearly-named single product overrides the aggregate branch.
-    if aggregate and _named_product(query, matches) is not None:
-        aggregate = False
-    if aggregate:
-        facts_text, ranked = compute_facts(query, products)
-        referenced = ranked[:5] or _relevant_matches(matches)
-    else:
-        referenced = _relevant_matches(matches)
+    facts_text = ""
 
-    referenced = _strip_scores(referenced)
-
-    blocks = []
-    table = _catalog_table(products)
-    if table:
-        blocks.append("FULL CATALOG:\n" + table)
+    if followup:
+        # Carry forward the earlier products as the focus of this turn.
+        scope = prior
+        if aggregate:
+            facts_text, ranked = compute_facts(query, scope)
+            referenced = ranked[:5] or scope[:5]
+        else:
+            referenced = scope[:5]
+        matches = scope
+        blocks = []
+        table = _catalog_table(products)
+        if table:
+            blocks.append("FULL CATALOG:\n" + table)
+        blocks.append("PRODUCTS IN FOCUS (what the user is asking about):\n" +
+                      "\n".join(f"- {_fmt(p)}: {p['description']}" for p in scope))
     else:
-        blocks.append("RELEVANT PRODUCTS:\n" +
-                      "\n".join(f"- {_fmt(p)}: {p['description']}" for p in matches))
+        matches = store.search(embed_one(query), k=top_k)
+        # A clearly-named single product overrides the aggregate branch.
+        if aggregate and _named_product(query, matches) is not None:
+            aggregate = False
+        if aggregate:
+            facts_text, ranked = compute_facts(query, products)
+            referenced = ranked[:5] or _relevant_matches(matches)
+        else:
+            referenced = _relevant_matches(matches)
+        blocks = []
+        table = _catalog_table(products)
+        if table:
+            blocks.append("FULL CATALOG:\n" + table)
+        else:
+            blocks.append("RELEVANT PRODUCTS:\n" +
+                          "\n".join(f"- {_fmt(p)}: {p['description']}" for p in matches))
+
     if facts_text:
         blocks.append("COMPUTED FACTS (use these exact numbers):\n" + facts_text)
 
+    referenced = _strip_scores(referenced)
     return {
         "products": products,
         "matches": matches,
         "referenced": referenced,
         "facts_text": facts_text,
         "aggregate": aggregate,
+        "followup": followup,
         "sources": [p["name"] for p in referenced],
         "context_blocks": blocks,
     }
 
 
-def _messages(ctx, query):
+def _history_messages(history, limit=6, max_chars=600):
+    """Convert recent client-sent turns into Groq messages (bounded)."""
+    msgs = []
+    for turn in (history or [])[-limit:]:
+        role = "assistant" if turn.get("role") == "assistant" else "user"
+        content = (turn.get("content") or "").strip()[:max_chars]
+        if content:
+            msgs.append({"role": role, "content": content})
+    return msgs
+
+
+def _messages(ctx, query, history=None):
     return [
         {"role": "system", "content": SYSTEM_PROMPT},
+        *_history_messages(history),
         {"role": "user",
          "content": "\n\n".join(ctx["context_blocks"]) + f"\n\nQuestion: {query}"},
     ]
 
 
-def answer(query, top_k=5):
+def answer(query, top_k=5, history=None, prior_names=None):
     """Return (answer_text, sources) for a query, grounded in the catalog."""
-    ctx = build_context(query, top_k)
+    ctx = build_context(query, top_k, prior_names=prior_names)
     if ctx is None:
         return "Please generate the product catalog first.", []
 
@@ -269,7 +320,7 @@ def answer(query, top_k=5):
     try:
         client = Groq(api_key=api_key)
         completion = client.chat.completions.create(
-            model=GROQ_MODEL, temperature=0.3, messages=_messages(ctx, query),
+            model=GROQ_MODEL, temperature=0.3, messages=_messages(ctx, query, history),
         )
         return completion.choices[0].message.content, ctx["sources"]
     except Exception as exc:
@@ -289,7 +340,7 @@ def _meta_payload(ctx):
 _EMPTY_META = {"products": [], "sources": [], "facts": "", "retrieved": [], "aggregate": False}
 
 
-def stream_answer(query, top_k=5):
+def stream_answer(query, top_k=5, history=None, prior_names=None):
     """Yield ('meta', dict) then one or more ('token', str) items. Never raises."""
     q = (query or "").strip()
     if not q:
@@ -297,7 +348,7 @@ def stream_answer(query, top_k=5):
         yield ("token", "Please enter a question.")
         return
 
-    ctx = build_context(q, top_k)
+    ctx = build_context(q, top_k, prior_names=prior_names)
     if ctx is None:
         yield ("meta", _EMPTY_META)
         yield ("token", "Please generate the product catalog first.")
@@ -313,7 +364,8 @@ def stream_answer(query, top_k=5):
     try:
         client = Groq(api_key=api_key)
         stream = client.chat.completions.create(
-            model=GROQ_MODEL, temperature=0.3, stream=True, messages=_messages(ctx, q),
+            model=GROQ_MODEL, temperature=0.3, stream=True,
+            messages=_messages(ctx, q, history),
         )
         for chunk in stream:
             delta = chunk.choices[0].delta.content

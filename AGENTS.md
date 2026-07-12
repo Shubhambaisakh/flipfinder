@@ -20,8 +20,9 @@ dropshippers. Two pages:
    and a "Why this answer?" panel exposing the retrieved context.
 
 It's a portfolio/resume project: keep it simple, self-contained, and deployable as a
-single container (Hugging Face Spaces friendly). No conversation history is kept
-(each chat query is independent).
+single container (Hugging Face Spaces friendly). The **server is stateless** (it
+stores no conversation), but the **client sends recent turns** with each request so
+follow-ups like *"tell me more about it"* work (see §9).
 
 ## 2. Tech stack
 
@@ -167,8 +168,8 @@ Base: same origin. In dev, Vite proxies `/api/*` → `http://localhost:8000`.
 | POST | `/api/generate-products` | `{ categories: string[], count_per_category?: number=5 }` | `{ products, new_count, total, message }` |
 | GET | `/api/products` | – | `{ products, total }` |
 | DELETE | `/api/products` | – | `{ message, deleted }` |
-| POST | `/api/chat` | `{ query }` | `{ answer, sources }` (non-streaming) |
-| POST | `/api/chat/stream` | `{ query }` | **SSE**: `event: meta` → `event: token`… → `event: done` |
+| POST | `/api/chat` | `{ query, history?, prior_products? }` | `{ answer, sources }` (non-streaming) |
+| POST | `/api/chat/stream` | `{ query, history?, prior_products? }` | **SSE**: `event: meta` → `event: token`… → `event: done` |
 | GET | `/api/chat/suggestions` | – | `{ suggestions: string[] }` |
 | GET | `/api/health` | – | `{ status, backend, total }` |
 
@@ -218,8 +219,15 @@ Secrets live in `backend/.env` (gitignored). Template: `backend/.env.example`.
   8000/5173 on launch; if hand-running, `pkill -f uvicorn; pkill -f vite` first.
 - **Self-contained only** — no external fonts/CDNs (offline + HF-safe). Embeddings run
   locally; only Groq is an external call, and the app degrades gracefully without it.
-- **Stateless chat** — do NOT add conversation history to requests; each query is
-  independent by design.
+- **Conversation memory is client-held** — the server stores nothing; `Chat.jsx`
+  sends the last ~6 turns (`history`) and the previous reply's product names
+  (`prior_products`) with each request. `rag._is_followup()` detects pronoun
+  follow-ups ("it", "those") and carries `prior_products` forward as the retrieval
+  focus instead of re-searching on the pronoun. `rag._messages()` prepends the
+  history turns so the LLM answer is context-aware. Keep it stateless server-side
+  (no DB session store) — that's the design.
+- **Python 3.9 target** — do NOT use `X | None` union syntax or other 3.10+ typing;
+  use `typing.Optional[...]` / `List[...]`. The dev machine runs Python 3.9.
 - **SSE format** is hand-written in `main.py` (`event:`/`data:` + blank line). The
   frontend parser in `Chat.jsx` splits on `\n\n`; keep them consistent.
 - **Product dedup is by `name`** — regeneration upserts, so identical names update in

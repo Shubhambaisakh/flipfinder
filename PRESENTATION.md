@@ -114,6 +114,8 @@ numbers → give both to the LLM → it answers grounded in real data.*
   LLM to use them verbatim. *This is the engineering story to lead with.*
 - **⚡ Real streaming** — Server-Sent Events; the answer types out live, and product
   cards appear instantly because retrieval happens before the LLM call.
+- **🧠 Conversation memory** — follow-ups like *"tell me more about it"* work, yet the
+  server stays stateless (the browser sends recent turns). No database, still ChatGPT-like.
 - **🔍 Transparency** — the "Why this answer?" panel exposes the retrieved context,
   proving the RAG actually works (great for building trust / for reviewers).
 - **🔌 Pluggable storage** — one interface, two backends (SQLite ↔ pgvector) chosen by
@@ -134,8 +136,11 @@ numbers → give both to the LLM → it answers grounded in real data.*
 - **Why send metadata before the tokens?** Retrieval finishes before generation, so
   cards + the "why" panel render immediately while text streams — better perceived
   speed.
-- **Why no chat history?** Deliberate scope choice — keeps each answer predictable and
-  the system simple; easy to add later if needed.
+- **Why keep the server stateless but still support memory?** The browser sends the
+  recent turns with each request, so follow-ups ("tell me more about it") work without
+  any server-side session store or database — simpler to deploy, still conversational.
+  For pronoun follow-ups it carries the previous products forward instead of
+  re-searching, which also keeps the exact-calculation feature correct across turns.
 
 ---
 
@@ -160,7 +165,9 @@ Number questions are answered by the program's own calculations over the full ca
 the LLM is told to use those exact figures.
 
 **"Does it store my conversations?"**
-No. Each question is independent — no history is kept.
+The server stores nothing — it's stateless. The recent turns are sent from the browser
+only to give follow-up questions context ("tell me more about it"), and are never
+persisted server-side.
 
 **"What does it cost to run?"**
 Embeddings and storage are free/local. The only paid piece is the Groq LLM calls, and

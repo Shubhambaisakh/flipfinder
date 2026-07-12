@@ -101,6 +101,17 @@ export default function Chat() {
   async function ask(query) {
     const q = query.trim()
     if (!q || loading) return
+
+    // Build conversation context from what's already on screen (no server storage).
+    const history = messages
+      .slice(-6)
+      .map((m) => ({ role: m.role, content: m.text }))
+      .filter((t) => t.content)
+    const lastAssistant = [...messages]
+      .reverse()
+      .find((m) => m.role === 'assistant' && m.products?.length)
+    const priorProducts = lastAssistant ? lastAssistant.products.map((p) => p.name) : []
+
     setInput('')
     setLoading(true)
     setMessages((m) => [
@@ -113,7 +124,7 @@ export default function Chat() {
       const res = await fetch('/api/chat/stream', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: q }),
+        body: JSON.stringify({ query: q, history, prior_products: priorProducts }),
       })
       const reader = res.body.getReader()
       const decoder = new TextDecoder()

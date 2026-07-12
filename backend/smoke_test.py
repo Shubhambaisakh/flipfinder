@@ -76,6 +76,17 @@ assert "Cheap Cable" in ctx["facts_text"], ctx["facts_text"]
 assert ctx["context_blocks"], "no prompt context built"
 print("build_context OK (aggregate detected, facts + referenced products)")
 
+# --- conversation memory: follow-up carries forward prior products ---
+fu = rag.build_context("tell me more about it", prior_names=["Yoga Mat"])
+assert fu and fu["followup"], fu
+assert [p["name"] for p in fu["referenced"]] == ["Yoga Mat"], fu["referenced"]
+print("follow-up carry-forward OK -> Yoga Mat (1 card, not re-searched)")
+
+fu2 = rag.build_context("which of those is cheapest?",
+                        prior_names=["Premium Drone", "Yoga Mat"])
+assert fu2 and fu2["followup"] and fu2["referenced"][0]["name"] == "Yoga Mat", fu2
+print("aggregate follow-up OK -> cheapest of those = Yoga Mat")
+
 # --- stream_answer yields meta then token(s), even without a Groq key ---
 os.environ.pop("GROQ_API_KEY", None)
 events = list(rag.stream_answer("cheapest product?"))

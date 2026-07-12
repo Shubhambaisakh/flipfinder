@@ -65,6 +65,7 @@ a clean demonstration of a modern **RAG (Retrieval-Augmented Generation) AI app*
 
 **Chat page**
 - 💬 **Streaming answers** (text appears live, like ChatGPT)
+- 🧠 **Remembers context** — ask a follow-up like *"tell me more about it"* and it knows
 - 🧮 **Accurate calculations** for price/margin/shipping questions
 - 🛍️ **Product cards** shown alongside answers
 - 💡 **Suggested questions** built from your actual catalog
@@ -115,8 +116,44 @@ Key ideas:
   answers are reliable.
 - **Grounding** — the AI is instructed to answer **only** from the provided products.
   If nothing fits, it says so.
-- **No memory** — each question is independent (no chat history), keeping it simple
-  and predictable.
+- **Conversation memory** — the server stores nothing, but the app sends the recent
+  turns with each question, so follow-ups like *"tell me more about it"* work. For a
+  pronoun follow-up it keeps the previous products in focus instead of re-searching.
+
+### How it remembers the conversation
+
+It feels like ChatGPT for follow-ups, but **nothing is stored on the server** — the
+memory lives in your browser. Here's the actual mechanism:
+
+```
+Turn 1: "tell me about StormChaser Jacket"
+        → browser saves the question, the answer, and the product(s) shown
+
+Turn 2: "tell me more about it"
+        → browser SENDS ALONG with the question:
+             • history        = the last few turns (Q + A text)
+             • prior_products = names of products shown in the last answer
+        → backend:
+             1. passes those recent turns to the LLM  → it understands "it"
+             2. sees it's a pronoun follow-up ("it")  → reuses prior_products
+                as the focus instead of searching for the word "it"
+        → answer stays on StormChaser, same card, exact numbers
+```
+
+In short:
+1. The **browser keeps the chat on screen** — that *is* the memory.
+2. Each new message quietly includes the **last ~6 turns** and the **products from
+   the previous answer**.
+3. The backend **prepends those turns** to what it sends the LLM (so pronouns like
+   *"it"*/*"those"* resolve), and for short pronoun follow-ups it **carries the
+   previous products forward** rather than re-searching on the pronoun (which would
+   match nothing useful).
+4. The server saves none of it — every request is self-contained, so there's no
+   database or session to manage.
+
+The relevant code: `frontend/src/pages/Chat.jsx` (sends `history` + `prior_products`)
+and `backend/rag.py` (`_is_followup()`, `_messages()`, and the follow-up branch in
+`build_context()`).
 
 ---
 
@@ -267,7 +304,9 @@ Secrets go in `backend/.env` (never committed — see `backend/.env.example`).
 
 - **Accurate by design:** number questions are computed in code, not by the LLM.
 - **Accumulating catalog:** products build up so the assistant "knows" more over time.
-- **Stateless chat:** each question stands alone — simple and predictable.
+- **Stateless server, client-held memory:** the server keeps no session state, yet
+  follow-up questions work because the browser sends the recent turns with each
+  request — conversational, but nothing to store or scale.
 - **Self-contained:** embeddings run locally; the only external call is to Groq, and
   the app degrades gracefully if the key is missing.
 

@@ -6,6 +6,7 @@ Serves the built React frontend for single-container deployment (HF Spaces / Rai
 
 import json
 import os
+from typing import List, Optional
 
 from dotenv import load_dotenv
 from fastapi import FastAPI
@@ -33,8 +34,15 @@ app.add_middleware(
 )
 
 
+class Turn(BaseModel):
+    role: str
+    content: str
+
+
 class ChatRequest(BaseModel):
     query: str
+    history: Optional[List[Turn]] = None        # recent turns (client-held, no DB)
+    prior_products: Optional[List[str]] = None  # product names shown in the last reply
 
 
 class GenerateRequest(BaseModel):
@@ -94,12 +102,17 @@ def api_clear_products():
     return {"message": f"Catalog cleared — {deleted} products removed", "deleted": deleted}
 
 
+def _history(req):
+    return [t.model_dump() for t in (req.history or [])]
+
+
 @app.post("/api/chat")
 def api_chat(req: ChatRequest):
     query = (req.query or "").strip()
     if not query:
         return {"answer": "Please enter a question.", "sources": []}
-    answer, sources = rag.answer(query)
+    answer, sources = rag.answer(query, history=_history(req),
+                                 prior_names=req.prior_products)
     return {"answer": answer, "sources": sources}
 
 
@@ -115,9 +128,12 @@ def _sse(event, payload):
 @app.post("/api/chat/stream")
 def api_chat_stream(req: ChatRequest):
     query = req.query or ""
+    history = _history(req)
+    prior_names = req.prior_products
 
     def event_stream():
-        for kind, payload in rag.stream_answer(query):
+        for kind, payload in rag.stream_answer(query, history=history,
+                                               prior_names=prior_names):
             yield _sse(kind, payload)
         yield _sse("done", {})
 
