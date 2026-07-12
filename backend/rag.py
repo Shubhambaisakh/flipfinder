@@ -56,11 +56,7 @@ def compute_facts(query, products):
         return "", []
 
     q = query.lower()
-    lines, names = [], []
-
-    def add(p):
-        if p["name"] not in names:
-            names.append(p["name"])
+    lines = []
 
     cheapest = min(products, key=lambda p: p["price"])
     priciest = max(products, key=lambda p: p["price"])
@@ -88,32 +84,55 @@ def compute_facts(query, products):
     lines.append(f"Fastest shipping: {_fmt(fastest)}.")
     lines.append(f"Slowest shipping: {_fmt(slowest)}.")
     lines.append(f"Most stock: {most_stock['name']} ({most_stock['stock']} units).")
-    for p in (cheapest, priciest, best_margin, fastest):
-        add(p)
 
     # Price-threshold filters, e.g. "under $20", "over 15".
     nums = re.findall(r"\$?\s*(\d+(?:\.\d+)?)", q)
-    if nums:
+    under = any(w in q for w in ["under", "below", "less than", "cheaper than",
+                                 "within", "max", "budget"])
+    over = any(w in q for w in ["over", "above", "more than", "at least"])
+    subset = products
+    if nums and (under or over):
         threshold = float(nums[0])
-        if any(w in q for w in ["under", "below", "less than", "cheaper than",
-                                "within", "max", "budget"]):
-            matched = sorted([p for p in products if p["price"] <= threshold],
-                             key=lambda p: p["price"])
-            lst = ", ".join(f"{p['name']} (${p['price']})" for p in matched[:10])
+        if under:
+            subset = sorted([p for p in products if p["price"] <= threshold],
+                            key=lambda p: p["price"])
+            lst = ", ".join(f"{p['name']} (${p['price']})" for p in subset[:10])
             lines.append(f"Products at or under ${threshold:.0f} "
-                         f"({len(matched)} total): {lst or 'none'}.")
-            for p in matched[:5]:
-                add(p)
-        elif any(w in q for w in ["over", "above", "more than", "at least"]):
-            matched = sorted([p for p in products if p["price"] >= threshold],
-                             key=lambda p: -p["price"])
-            lst = ", ".join(f"{p['name']} (${p['price']})" for p in matched[:10])
+                         f"({len(subset)} total): {lst or 'none'}.")
+        else:
+            subset = sorted([p for p in products if p["price"] >= threshold],
+                            key=lambda p: -p["price"])
+            lst = ", ".join(f"{p['name']} (${p['price']})" for p in subset[:10])
             lines.append(f"Products at or over ${threshold:.0f} "
-                         f"({len(matched)} total): {lst or 'none'}.")
-            for p in matched[:5]:
-                add(p)
+                         f"({len(subset)} total): {lst or 'none'}.")
 
-    return "\n".join(lines), names
+    # Ordered list of products most relevant to THIS aggregate — used for cards.
+    if any(w in q for w in ["cheap", "cheapest", "affordable", "budget",
+                            "lowest price", "least expensive"]):
+        ranked = sorted(subset, key=lambda p: p["price"])
+    elif any(w in q for w in ["expensive", "priciest", "highest price", "most expensive"]):
+        ranked = sorted(subset, key=lambda p: -p["price"])
+    elif "lowest margin" in q or "worst margin" in q:
+        ranked = sorted(subset, key=lambda p: p["margin_percent"])
+    elif any(w in q for w in ["margin", "profit", "profitable"]):
+        ranked = sorted(subset, key=lambda p: -p["margin_percent"])
+    elif any(w in q for w in ["fastest", "quickest"]):
+        ranked = sorted(subset, key=lambda p: p["shipping_days"])
+    elif any(w in q for w in ["slowest", "longest"]):
+        ranked = sorted(subset, key=lambda p: -p["shipping_days"])
+    elif "stock" in q:
+        ranked = sorted(subset, key=lambda p: -p["stock"])
+    elif subset is not products:
+        ranked = subset  # pure price-threshold query, already sorted
+    else:
+        # generic aggregate (average / count / …) → the key extremes, de-duped
+        ranked, seen = [], set()
+        for p in (cheapest, priciest, best_margin, fastest):
+            if p["name"] not in seen:
+                seen.add(p["name"])
+                ranked.append(p)
+
+    return "\n".join(lines), ranked
 
 
 def _catalog_table(products, limit=60):
@@ -138,11 +157,55 @@ def _fallback_answer(query, matches, facts_text):
             "\n\n".join(parts))
 
 
+def _relevant_matches(matches, max_cards=3):
+    """Filter semantic matches to only the clearly-relevant ones (for cards).
+
+    A specific-product question has one dominant match, so we keep the top hit and
+    only add others whose similarity is close to it. This avoids showing 5 unrelated
+    cards for a "tell me about X" style question.
+    """
+    if not matches:
+        return []
+    top = matches[0].get("score", 0.0)
+    out = [matches[0]]
+    for p in matches[1:]:
+        s = p.get("score", 0.0)
+        if s >= top - 0.12 and s >= 0.30 and len(out) < max_cards:
+            out.append(p)
+    return out
+
+
+def _strip_scores(products):
+    return [{k: v for k, v in p.items() if k != "score"} for p in products]
+
+
+def _named_product(query, matches):
+    """Return the top match if its name clearly appears in the query, else None.
+
+    Lets a specific-product question win over the aggregate branch even when it
+    contains an aggregate word (e.g. "is the StormChaser jacket high margin?").
+    Uses whole-word matching so "cheapest" doesn't falsely match a "Cheap ..." name.
+    """
+    if not matches:
+        return None
+    top = matches[0]
+    q = query.lower()
+    tokens = re.findall(r"[a-z0-9]{4,}", top["name"].lower())
+    if not tokens:
+        return None
+    hits = sum(1 for t in tokens if re.search(r"\b" + re.escape(t) + r"\b", q))
+    return top if hits >= max(1, (len(tokens) + 1) // 2) else None
+
+
 def build_context(query, top_k=5):
     """Gather retrieval + aggregate context for a query (backend-agnostic).
 
     Returns a dict, or None when the catalog is empty. Shared by the non-streaming
     answer() and the streaming path so both ground identically.
+
+    Card selection: aggregate questions ("cheapest", "under $20") show the ranked
+    set of matching products; specific/recommendation questions show only the
+    clearly-relevant semantic matches (usually one).
     """
     store = get_store()
     products = store.all()
@@ -151,21 +214,18 @@ def build_context(query, top_k=5):
 
     matches = store.search(embed_one(query), k=top_k)
 
-    facts_text, fact_names = "", []
+    facts_text = ""
     aggregate = _has_aggregate_intent(query)
+    # A clearly-named single product overrides the aggregate branch.
+    if aggregate and _named_product(query, matches) is not None:
+        aggregate = False
     if aggregate:
-        facts_text, fact_names = compute_facts(query, products)
+        facts_text, ranked = compute_facts(query, products)
+        referenced = ranked[:5] or _relevant_matches(matches)
+    else:
+        referenced = _relevant_matches(matches)
 
-    # Referenced products (for cards): semantic matches first, then any product
-    # named in the computed facts that isn't already included.
-    referenced = list(matches)
-    seen = {p["name"] for p in matches}
-    by_name = {p["name"]: p for p in products}
-    for n in fact_names:
-        if n not in seen and n in by_name:
-            referenced.append(by_name[n])
-            seen.add(n)
-    referenced = referenced[:5]
+    referenced = _strip_scores(referenced)
 
     blocks = []
     table = _catalog_table(products)

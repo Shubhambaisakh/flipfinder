@@ -129,7 +129,12 @@ class SqliteStore:
         mat = np.asarray([json.loads(r[9]) for r in rows], dtype=np.float32)
         scores = mat @ q  # embeddings are normalized -> dot product == cosine
         top = np.argsort(-scores)[:k]
-        return [_row_to_product(rows[i][:9]) for i in top]
+        out = []
+        for i in top:
+            p = _row_to_product(rows[i][:9])
+            p["score"] = float(scores[i])
+            out.append(p)
+        return out
 
     def clear(self):
         with self._conn() as c:
@@ -220,11 +225,17 @@ class PgVectorStore:
         with self._conn() as c:
             rows = c.execute(
                 """SELECT id, name, category, price, supplier, shipping_days,
-                          margin_percent, stock, description
+                          margin_percent, stock, description,
+                          1 - (embedding <=> %s) AS score
                    FROM products ORDER BY embedding <=> %s LIMIT %s""",
-                (vec, k),
+                (vec, vec, k),
             ).fetchall()
-        return [_row_to_product(r) for r in rows]
+        out = []
+        for r in rows:
+            p = _row_to_product(r[:9])
+            p["score"] = float(r[9])
+            out.append(p)
+        return out
 
     def clear(self):
         with self._conn() as c:
